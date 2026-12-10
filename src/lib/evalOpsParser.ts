@@ -1449,7 +1449,7 @@ export function mapStudentEvaluatorSchedules(
     // Determine whether this course qualifies as Sub-Schedule Differentiated Mode,
     // OR if it is a Normal Course with multiple conflicting Schedule IDs.
     const hasMultipleAssignedSchedules = assignedCandidateScheduleIds.size > 1;
-    const hasDateDifferentiated = dateToScheduleMap.size > 0 || Array.from(candidateScheduleDates.values()).some((ds) => ds.size > 0);
+    const hasDateDifferentiated = dateToScheduleMap.size > 0;
 
     const isSubScheduleDifferentiated =
       hasMultipleAssignedSchedules ||

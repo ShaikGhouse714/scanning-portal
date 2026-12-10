@@ -3,10 +3,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 import {
-  Link2,
   Search,
   Download,
-  RefreshCw,
   AlertTriangle,
   AlertCircle,
   FileSpreadsheet,
@@ -24,6 +22,12 @@ import {
   ArrowUpDown,
 } from 'lucide-react';
 import { isMissingOrPlaceholder } from '@/lib/evalOpsParser';
+import {
+  useSavedEvalSheets,
+  AddGoogleSheetHeaderButton,
+  SavedEvalSheetCompactCard,
+  SavedEvalSheetModals,
+} from './SavedEvalSheetControls';
 
 interface ExtractedRow {
   id: string;
@@ -45,7 +49,6 @@ export const QUESTION_WISE_REASON = 'Question wise evaluation - check the raw da
 
 export const EvalScheduleExtractor: React.FC = () => {
   // Google Sheet URL & State
-  const [sheetUrl, setSheetUrl] = useState<string>('');
   const [isLoadingSheet, setIsLoadingSheet] = useState<boolean>(false);
   const [sheetError, setSheetError] = useState<string | null>(null);
 
@@ -75,17 +78,25 @@ export const EvalScheduleExtractor: React.FC = () => {
   const [copiedSelectedIdsSuccess, setCopiedSelectedIdsSuccess] = useState<boolean>(false);
   const [copiedSchoolKey, setCopiedSchoolKey] = useState<string | null>(null);
 
-  // Load saved Google Sheet URL from localStorage on mount
-  useEffect(() => {
-    try {
-      const savedUrl = localStorage.getItem('eval_ops_master_sheet_url');
-      if (savedUrl) {
-        setSheetUrl(savedUrl);
-      }
-    } catch {
-      // localStorage fallback
-    }
+  const syncSheetRef = React.useRef<
+    (overrideUrl?: string, targetSheetName?: string, isExplicitRefresh?: boolean, overrideSheetId?: string) => Promise<void>
+  >(async () => {});
+
+  const handleBeforeSheetSwitch = React.useCallback(() => {
+    setMasterRows([]);
+    setAvailableSheets([]);
+    setAllAvailableScheduleIds([]);
+    setAvailableSchools([]);
+    setHasExtracted(false);
+    setSheetError(null);
   }, []);
+
+  const sheetMgr = useSavedEvalSheets({
+    onSync: (url, subsheetName, forceRefresh, sheetId) =>
+      syncSheetRef.current(url, subsheetName, forceRefresh, sheetId),
+    onBeforeSwitch: handleBeforeSheetSwitch,
+  });
+  const { sheetUrl, setSheetUrl } = sheetMgr;
 
   // Parse Schedule IDs from input (handles commas, spaces, newlines, semicolons)
   const parsedTargetScheduleIds = useMemo(() => {
@@ -98,8 +109,14 @@ export const EvalScheduleExtractor: React.FC = () => {
   }, [scheduleIdsInput]);
 
   // Connect & Fetch Master Sheet ("Total Data" subsheet priority)
-  const handleFetchSheet = async (overrideUrl?: string, targetSheetName?: string, isExplicitRefresh: boolean = false) => {
-    const urlToFetch = (overrideUrl || sheetUrl).trim();
+  const handleFetchSheet = async (
+    overrideUrl?: string,
+    targetSheetName?: string,
+    isExplicitRefresh: boolean = false,
+    overrideSheetId?: string
+  ) => {
+    const urlToFetch = (overrideUrl !== undefined ? overrideUrl : sheetUrl).trim();
+    const subsheetToUse = (targetSheetName !== undefined ? targetSheetName : sheetMgr.targetSubsheet).trim();
     if (!urlToFetch) {
       setSheetError('Please enter a Google Sheet URL or Published Web link.');
       return;
@@ -117,7 +134,7 @@ export const EvalScheduleExtractor: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           url: urlToFetch,
-          targetSheet: targetSheetName,
+          targetSheet: subsheetToUse || undefined,
           forceRefresh: isExplicitRefresh,
         }),
         signal: controller.signal,
@@ -129,20 +146,24 @@ export const EvalScheduleExtractor: React.FC = () => {
         throw new Error(data.message || 'Failed to fetch Google Sheet data.');
       }
 
+      const resolvedSheetName = data.sheetName || subsheetToUse || 'Total Data';
+      const syncTimestamp = new Date().toLocaleTimeString();
+
       setMasterRows(data.rows || []);
-      setSheetName(data.sheetName || 'Total Data');
+      setSheetName(resolvedSheetName);
       setIsTotalDataSheet(Boolean(data.isTotalDataSheet));
       setAvailableSheets(data.sheetNames || []);
       setAllAvailableScheduleIds(data.uniqueScheduleIds || []);
       setAvailableSchools(data.uniqueSchools || []);
-      setLastSyncTime(new Date().toLocaleTimeString());
+      setLastSyncTime(syncTimestamp);
 
-      // Save to localStorage
-      try {
-        localStorage.setItem('eval_ops_master_sheet_url', urlToFetch);
-      } catch {
-        // ignore
-      }
+      sheetMgr.markSheetSynced(overrideSheetId, {
+        url: urlToFetch,
+        subsheetName: resolvedSheetName,
+        lastSyncedAt: syncTimestamp,
+        totalRows: (data.rows || []).length,
+        availableIdsCount: (data.uniqueScheduleIds || []).length,
+      });
     } catch (err: any) {
       clearTimeout(timeoutId);
       const isTimeout = err.name === 'AbortError';
@@ -155,6 +176,7 @@ export const EvalScheduleExtractor: React.FC = () => {
       setIsLoadingSheet(false);
     }
   };
+  syncSheetRef.current = handleFetchSheet;
 
   // Perform Extraction Filtering
   const handleExtractEntries = () => {
@@ -574,6 +596,11 @@ export const EvalScheduleExtractor: React.FC = () => {
         </div>
 
         <div className="flex items-center space-x-3">
+          <AddGoogleSheetHeaderButton
+            count={sheetMgr.savedSheets.length}
+            onClick={() => sheetMgr.handleOpenAddModal()}
+          />
+
           <button
             type="button"
             onClick={() => setShowHelpModal(true)}
@@ -724,124 +751,31 @@ export const EvalScheduleExtractor: React.FC = () => {
           </div>
         </div>
 
-        {/* CARD 01: SOURCE GOOGLE SHEET */}
-        <div className="lg:col-span-4 p-5 rounded-2xl bg-[#09090b] border border-[#27272a] shadow-xl flex flex-col justify-between space-y-4 order-2">
-          <div className="space-y-3.5">
-            <div className="flex items-center justify-between pb-2.5 border-b border-[#222222]">
-              <div className="flex items-center space-x-2">
-                <div className="w-6 h-6 rounded-md bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-400 text-xs font-mono font-bold">
-                  01
-                </div>
-                <h3 className="text-xs font-bold text-zinc-300 uppercase tracking-wider font-mono">
-                  Source Google Sheet
-                </h3>
-              </div>
-
-              {masterRows.length > 0 ? (
-                <span className="inline-flex items-center space-x-1.5 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[10px] font-mono">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                  <span>Connected</span>
-                </span>
-              ) : (
-                <span className="text-[10px] font-mono text-zinc-500">Not Connected</span>
-              )}
-            </div>
-
-            <div className="text-[11px] text-zinc-400">
-              <span>Google Sheet URL:</span>
-            </div>
-
-            {/* URL Input */}
-            <div className="relative">
-              <Link2 className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500" />
-              <input
-                type="text"
-                value={sheetUrl}
-                onChange={(e) => setSheetUrl(e.target.value)}
-                placeholder="Paste published CSV/web URL..."
-                className="w-full bg-[#000000] border border-[#27272a] focus:border-white focus:outline-none rounded-lg pl-8 pr-3 py-2 text-xs text-white placeholder-zinc-500 transition-colors font-mono"
-              />
-            </div>
-
-            {/* Subsheet preview indicator before connected stats appear */}
-            {sheetName && masterRows.length === 0 && (
-              <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-[11px] font-mono">
-                <span className="text-zinc-400">Target Subsheet:</span>
-                <span
-                  className={`px-2 py-0.5 rounded font-bold ${
-                    isTotalDataSheet
-                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                      : 'bg-zinc-800 text-white'
-                  }`}
-                >
-                  {sheetName} {isTotalDataSheet && '✓'}
-                </span>
-              </div>
-            )}
-
-            {/* Connect Button */}
-            <button
-              type="button"
-              onClick={() => handleFetchSheet(undefined, undefined, true)}
-              disabled={isLoadingSheet}
-              className="w-full inline-flex items-center justify-center space-x-2 px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white font-medium text-xs transition-colors border border-zinc-700 disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSheet ? 'animate-spin' : ''}`} />
-              <span>
-                {isLoadingSheet
-                  ? 'Syncing Google Sheet...'
-                  : masterRows.length > 0
-                  ? 'Re-sync Live Sheet'
-                  : 'Connect Sheet'}
-              </span>
-            </button>
-
-            {/* Compact Sheet Stats if Connected */}
-            {masterRows.length > 0 && (
-              <div className="p-3 rounded-xl bg-[#121214] border border-[#27272a] space-y-2 text-[11px] font-mono text-zinc-400">
-                <div className="flex justify-between items-center">
-                  <span className="text-zinc-500">Subsheet:</span>
-                  <span
-                    className={`px-2 py-0.5 rounded font-semibold ${
-                      isTotalDataSheet
-                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/25'
-                        : 'text-white'
-                    }`}
-                  >
-                    {sheetName} {isTotalDataSheet && '✓'}
-                  </span>
-                </div>
-                <div className="flex justify-between items-center">
-                  <span className="text-zinc-500">Total Rows:</span>
-                  <strong className="text-white">{masterRows.length.toLocaleString()}</strong>
-                </div>
-                <div className="flex justify-between items-center">
-                  <span className="text-zinc-500">Available IDs:</span>
-                  <strong className="text-white">{allAvailableScheduleIds.length}</strong>
-                </div>
-                {availableSchools.length > 0 && (
-                  <div className="flex justify-between items-center">
-                    <span className="text-zinc-500">Schools:</span>
-                    <span className="text-zinc-300 truncate max-w-[140px]" title={availableSchools.join(', ')}>
-                      {availableSchools.length} Schools
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="pt-2 border-t border-[#27272a]">
-            <button
-              type="button"
-              onClick={() => setShowHelpModal(true)}
-              className="text-[11px] text-zinc-500 hover:text-zinc-300 flex items-center space-x-1.5 font-mono transition-colors"
-            >
-              <HelpCircle className="w-3.5 h-3.5" />
-              <span>How to publish "Total Data"?</span>
-            </button>
-          </div>
-        </div>
+        {/* CARD 01: SOURCE GOOGLE SHEET (With Saved Named Sheets Manager) */}
+        <SavedEvalSheetCompactCard
+          savedSheets={sheetMgr.savedSheets}
+          selectedSheetId={sheetMgr.selectedSheetId}
+          sheetUrl={sheetUrl}
+          onChangeUrl={setSheetUrl}
+          targetSubsheet={sheetMgr.targetSubsheet}
+          availableSheets={availableSheets}
+          sheetName={sheetName}
+          isTotalDataSheet={isTotalDataSheet}
+          isLoadingSheet={isLoadingSheet}
+          totalRows={masterRows.length}
+          availableIdsCount={allAvailableScheduleIds.length}
+          availableSchools={availableSchools}
+          onSelectSheet={sheetMgr.handleSelectSheet}
+          onOpenAddModal={() => sheetMgr.handleOpenAddModal()}
+          onOpenEditModal={sheetMgr.handleOpenEditModal}
+          onDeleteSheet={sheetMgr.handleDeleteSheet}
+          onChangeSubsheet={(sn) => {
+            sheetMgr.setTargetSubsheet(sn);
+            handleFetchSheet(sheetUrl, sn, true);
+          }}
+          onFetchSheet={() => handleFetchSheet(undefined, undefined, true)}
+          onShowHelp={() => setShowHelpModal(true)}
+        />
       </div>
 
       {/* EXTRACTION RESULTS */}
@@ -1487,6 +1421,30 @@ export const EvalScheduleExtractor: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Add & Edit Saved Google Sheet Modals */}
+      <SavedEvalSheetModals
+        showAddModal={sheetMgr.showAddModal}
+        onCloseAddModal={() => sheetMgr.setShowAddModal(false)}
+        newSheetName={sheetMgr.newSheetName}
+        onChangeNewSheetName={sheetMgr.setNewSheetName}
+        newSheetUrl={sheetMgr.newSheetUrl}
+        onChangeNewSheetUrl={sheetMgr.setNewSheetUrl}
+        newSubsheetName={sheetMgr.newSubsheetName}
+        onChangeNewSubsheetName={sheetMgr.setNewSubsheetName}
+        addModalError={sheetMgr.addModalError}
+        onAddNewSheet={sheetMgr.handleAddNewSheet}
+        showEditModal={sheetMgr.showEditModal}
+        onCloseEditModal={() => sheetMgr.setShowEditModal(false)}
+        editSheetName={sheetMgr.editSheetName}
+        onChangeEditSheetName={sheetMgr.setEditSheetName}
+        editSheetUrl={sheetMgr.editSheetUrl}
+        onChangeEditSheetUrl={sheetMgr.setEditSheetUrl}
+        editSubsheetName={sheetMgr.editSubsheetName}
+        onChangeEditSubsheetName={sheetMgr.setEditSubsheetName}
+        editModalError={sheetMgr.editModalError}
+        onSaveEditedSheet={sheetMgr.handleSaveEditedSheet}
+      />
     </div>
   );
 };

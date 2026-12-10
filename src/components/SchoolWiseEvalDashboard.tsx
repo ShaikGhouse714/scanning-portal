@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 import {
   GraduationCap,
@@ -15,7 +15,6 @@ import {
   Copy,
   Check,
   RefreshCw,
-  Link2,
   Layers,
   BookOpen,
   ArrowRight,
@@ -26,19 +25,25 @@ import { aggregateChiefBySchool } from '@/lib/chiefEvaluatorStats';
 import { ChiefEvaluatorSchoolSpace } from './ChiefEvaluatorSchoolSpace';
 import { CustomDropdown } from './CustomDropdown';
 import { SegmentedToggle } from './SegmentedToggle';
+import {
+  useSavedEvalSheets,
+  AddGoogleSheetHeaderButton,
+  SavedEvalSheetWideBar,
+  SavedEvalSheetModals,
+} from './SavedEvalSheetControls';
 
 export const SchoolWiseEvalDashboard: React.FC = () => {
   // Active Entity Space inside the Dashboard
   const [activeEntity, setActiveEntity] = useState<'OVERVIEW' | 'CHIEF_SPACE'>('OVERVIEW');
 
   // Google Sheet URL & State
-  const [sheetUrl, setSheetUrl] = useState<string>('');
   const [isLoadingSheet, setIsLoadingSheet] = useState<boolean>(false);
   const [sheetError, setSheetError] = useState<string | null>(null);
 
   // Master Sheet Loaded Data
   const [masterRows, setMasterRows] = useState<MasterEvalRow[]>([]);
   const [sheetName, setSheetName] = useState<string>('');
+  const [availableSheets, setAvailableSheets] = useState<string[]>([]);
   const [lastSyncTime, setLastSyncTime] = useState<string | null>(null);
 
   // Selected School Code (e.g. 'SCE', 'ALL', etc.)
@@ -55,22 +60,34 @@ export const SchoolWiseEvalDashboard: React.FC = () => {
   // Feedback State for Copy Schedule IDs
   const [copiedScheduleIds, setCopiedScheduleIds] = useState<boolean>(false);
 
-  // Load saved Google Sheet URL on mount and auto-fetch
-  useEffect(() => {
-    try {
-      const savedUrl = localStorage.getItem('eval_ops_master_sheet_url');
-      if (savedUrl) {
-        setSheetUrl(savedUrl);
-        handleFetchSheet(savedUrl, undefined, false);
-      }
-    } catch {
-      // localStorage fallback
-    }
+  const syncSheetRef = React.useRef<
+    (overrideUrl?: string, targetSheetName?: string, isExplicitRefresh?: boolean, overrideSheetId?: string) => Promise<void>
+  >(async () => {});
+
+  const handleBeforeSheetSwitch = React.useCallback(() => {
+    setMasterRows([]);
+    setAvailableSheets([]);
+    setSelectedSchool('');
+    setSheetError(null);
   }, []);
 
+  const sheetMgr = useSavedEvalSheets({
+    onSync: (url, subsheetName, forceRefresh, sheetId) =>
+      syncSheetRef.current(url, subsheetName, forceRefresh, sheetId),
+    onBeforeSwitch: handleBeforeSheetSwitch,
+    autoSyncOnMount: true,
+  });
+  const { sheetUrl } = sheetMgr;
+
   // Connect & Fetch Master Sheet ("Total Data" subsheet priority)
-  const handleFetchSheet = async (overrideUrl?: string, targetSheetName?: string, isExplicitRefresh: boolean = false) => {
-    const urlToFetch = (overrideUrl || sheetUrl).trim();
+  const handleFetchSheet = async (
+    overrideUrl?: string,
+    targetSheetName?: string,
+    isExplicitRefresh: boolean = false,
+    overrideSheetId?: string
+  ) => {
+    const urlToFetch = (overrideUrl !== undefined ? overrideUrl : sheetUrl).trim();
+    const subsheetToUse = (targetSheetName !== undefined ? targetSheetName : sheetMgr.targetSubsheet).trim();
     if (!urlToFetch) {
       setSheetError('Please enter a Google Sheet URL or Published Web link.');
       return;
@@ -88,7 +105,7 @@ export const SchoolWiseEvalDashboard: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           url: urlToFetch,
-          targetSheet: targetSheetName,
+          targetSheet: subsheetToUse || undefined,
           forceRefresh: isExplicitRefresh,
         }),
         signal: controller.signal,
@@ -101,27 +118,34 @@ export const SchoolWiseEvalDashboard: React.FC = () => {
       }
 
       const rows: MasterEvalRow[] = data.rows || [];
+      const resolvedSheetName = data.sheetName || subsheetToUse || 'Total Data';
+      const syncTimestamp = new Date().toLocaleTimeString();
+
       setMasterRows(rows);
-      setSheetName(data.sheetName || 'Total Data');
-      setLastSyncTime(new Date().toLocaleTimeString());
+      setSheetName(resolvedSheetName);
+      setAvailableSheets(data.sheetNames || []);
+      setLastSyncTime(syncTimestamp);
 
-      // Save to localStorage for seamless persistence
-      try {
-        localStorage.setItem('eval_ops_master_sheet_url', urlToFetch);
-      } catch {
-        // ignore
-      }
+      sheetMgr.markSheetSynced(overrideSheetId, {
+        url: urlToFetch,
+        subsheetName: resolvedSheetName,
+        lastSyncedAt: syncTimestamp,
+        totalRows: rows.length,
+        availableIdsCount: Array.isArray(data.uniqueScheduleIds) ? data.uniqueScheduleIds.length : undefined,
+      });
 
-      // If no school is selected yet, default to the school with the most students or 'ALL'
-      if (!selectedSchool && rows.length > 0) {
+      // Default to the school with the most students when switching/loading rows
+      if (rows.length > 0) {
         const counts = new Map<string, number>();
         rows.forEach((r) => {
           const code = (r.schoolCode || 'UNKNOWN').trim().toUpperCase();
           counts.set(code, (counts.get(code) || 0) + 1);
         });
-        const topSchool = Array.from(counts.entries()).sort((a, b) => b[1] - a[1])[0];
-        if (topSchool) {
-          setSelectedSchool(topSchool[0]);
+        if (!selectedSchool || !counts.has(selectedSchool.toUpperCase())) {
+          const topSchool = Array.from(counts.entries()).sort((a, b) => b[1] - a[1])[0];
+          if (topSchool) {
+            setSelectedSchool(topSchool[0]);
+          }
         }
       }
     } catch (err: any) {
@@ -136,6 +160,7 @@ export const SchoolWiseEvalDashboard: React.FC = () => {
       setIsLoadingSheet(false);
     }
   };
+  syncSheetRef.current = handleFetchSheet;
 
   // Single O(N) school aggregation powering both School Selector and Chief Evaluator Space
   const chiefSummary = useMemo(() => aggregateChiefBySchool(masterRows), [masterRows]);
@@ -379,8 +404,13 @@ export const SchoolWiseEvalDashboard: React.FC = () => {
 
         {/* Sync Controls */}
         <div className="flex items-center space-x-2 shrink-0">
+          <AddGoogleSheetHeaderButton
+            count={sheetMgr.savedSheets.length}
+            onClick={() => sheetMgr.handleOpenAddModal()}
+          />
+
           <button
-            onClick={() => handleFetchSheet(sheetUrl, sheetName, true)}
+            onClick={() => handleFetchSheet(sheetUrl, sheetName || sheetMgr.targetSubsheet, true)}
             disabled={isLoadingSheet || !sheetUrl.trim()}
             className="flex items-center space-x-2 px-3.5 py-2 rounded-xl bg-[#121214] hover:bg-[#18181b] border border-[#27272a] text-xs font-semibold text-zinc-200 hover:text-white transition-all disabled:opacity-50"
             title="Force refresh live data from Google Sheets"
@@ -411,48 +441,44 @@ export const SchoolWiseEvalDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Neat Single-Line Google Sheet Connection */}
-      <div className="p-3.5 rounded-xl bg-[#09090b] border border-[#222222] flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
-        <div className="flex items-center space-x-2 text-zinc-400">
-          <Link2 className="w-3.5 h-3.5 text-zinc-500" />
-          <span className="font-semibold text-zinc-300">Google Sheet:</span>
-          {sheetName && (
-            <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 border border-zinc-700">
-              Subsheet: {sheetName}
-            </span>
-          )}
-          {lastSyncTime && <span className="text-[10px] text-zinc-500 font-mono">Synced: {lastSyncTime}</span>}
-        </div>
-
-        <div className="flex items-center space-x-2 flex-1 max-w-xl">
-          <input
-            type="text"
-            value={sheetUrl}
-            onChange={(e) => setSheetUrl(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') handleFetchSheet(sheetUrl, undefined, true);
-            }}
-            placeholder="Paste Google Sheet URL..."
-            className="w-full px-3 py-1.5 text-xs font-mono rounded-lg bg-black border border-[#27272a] text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500"
-          />
-          <button
-            onClick={() => handleFetchSheet(sheetUrl, undefined, true)}
-            disabled={isLoadingSheet || !sheetUrl.trim()}
-            className="px-3.5 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-black text-xs font-bold transition-all disabled:opacity-50 shrink-0"
-          >
-            {masterRows.length > 0 ? 'Update' : 'Connect'}
-          </button>
-        </div>
-      </div>
+      {/* MULTI-SHEET SELECTOR & LIVE SYNC CONTROL BAR (Matches Result Ops) */}
+      <SavedEvalSheetWideBar
+        savedSheets={sheetMgr.savedSheets}
+        selectedSheetId={sheetMgr.selectedSheetId}
+        sheetUrl={sheetUrl}
+        targetSubsheet={sheetMgr.targetSubsheet}
+        availableSheets={availableSheets}
+        activeSheetName={sheetName}
+        lastSyncTime={lastSyncTime}
+        isLoading={isLoadingSheet}
+        onSelectSheet={sheetMgr.handleSelectSheet}
+        onOpenEditModal={sheetMgr.handleOpenEditModal}
+        onOpenAddModal={() => sheetMgr.handleOpenAddModal()}
+        onDeleteSheet={sheetMgr.handleDeleteSheet}
+        onChangeSubsheet={(sn) => {
+          sheetMgr.setTargetSubsheet(sn);
+          if (availableSheets.length > 1 && sheetUrl.trim()) {
+            handleFetchSheet(sheetUrl, sn, true);
+          }
+        }}
+        onSync={() => handleFetchSheet(sheetUrl, sheetMgr.targetSubsheet, true)}
+      />
 
       {/* Empty State when no Google Sheet is connected yet */}
       {masterRows.length === 0 && !isLoadingSheet && (
-        <div className="p-12 rounded-2xl bg-[#09090b] border border-dashed border-[#27272a] text-center max-w-lg mx-auto my-8">
-          <Building2 className="w-8 h-8 text-indigo-400 mx-auto mb-3 opacity-70" />
+        <div className="p-12 rounded-2xl bg-[#09090b] border border-dashed border-[#27272a] text-center max-w-lg mx-auto my-8 space-y-3">
+          <Building2 className="w-8 h-8 text-indigo-400 mx-auto opacity-70" />
           <h3 className="text-sm font-bold text-white">Connect Google Sheet Total Data</h3>
-          <p className="text-xs text-zinc-400 mt-1">
-            Paste your Google Sheet link above and click Connect to explore school-wise stats and the Chief Evaluator elaborated space.
+          <p className="text-xs text-zinc-400">
+            Select a saved Google Sheet above or add a new named sheet link to explore school-wise stats and the Chief Evaluator space.
           </p>
+          <button
+            type="button"
+            onClick={() => sheetMgr.handleOpenAddModal()}
+            className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black font-bold text-xs transition-colors"
+          >
+            <span>+ Add Google Sheet</span>
+          </button>
         </div>
       )}
 
@@ -1064,6 +1090,30 @@ export const SchoolWiseEvalDashboard: React.FC = () => {
           </div>
         </>
       )}
+
+      {/* Add & Edit Saved Google Sheet Modals */}
+      <SavedEvalSheetModals
+        showAddModal={sheetMgr.showAddModal}
+        onCloseAddModal={() => sheetMgr.setShowAddModal(false)}
+        newSheetName={sheetMgr.newSheetName}
+        onChangeNewSheetName={sheetMgr.setNewSheetName}
+        newSheetUrl={sheetMgr.newSheetUrl}
+        onChangeNewSheetUrl={sheetMgr.setNewSheetUrl}
+        newSubsheetName={sheetMgr.newSubsheetName}
+        onChangeNewSubsheetName={sheetMgr.setNewSubsheetName}
+        addModalError={sheetMgr.addModalError}
+        onAddNewSheet={sheetMgr.handleAddNewSheet}
+        showEditModal={sheetMgr.showEditModal}
+        onCloseEditModal={() => sheetMgr.setShowEditModal(false)}
+        editSheetName={sheetMgr.editSheetName}
+        onChangeEditSheetName={sheetMgr.setEditSheetName}
+        editSheetUrl={sheetMgr.editSheetUrl}
+        onChangeEditSheetUrl={sheetMgr.setEditSheetUrl}
+        editSubsheetName={sheetMgr.editSubsheetName}
+        onChangeEditSubsheetName={sheetMgr.setEditSubsheetName}
+        editModalError={sheetMgr.editModalError}
+        onSaveEditedSheet={sheetMgr.handleSaveEditedSheet}
+      />
     </div>
   );
 };

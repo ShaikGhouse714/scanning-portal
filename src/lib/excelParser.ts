@@ -44,6 +44,17 @@ export function extractDateString(val: any): string {
   return str;
 }
 
+// Parse integer counts safely, stripping thousands-separator commas (e.g. "1,234" -> 1234)
+function parseCleanCount(val: any): number {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? Math.max(0, Math.round(val)) : 0;
+  }
+  const cleaned = String(val ?? '').replace(/,/g, '').trim();
+  if (!cleaned) return 0;
+  const parsed = parseInt(cleaned, 10);
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+}
+
 // 1. Parse Portal Excel / CSV File
 export function parsePortalData(data: string | ArrayBuffer): PortalExamSlot[] {
   let workbook: XLSX.WorkBook;
@@ -89,9 +100,9 @@ export function parsePortalData(data: string | ArrayBuffer): PortalExamSlot[] {
     const semester = String(getVal('Semester', 'Sem') || '').trim();
     const programme = String(getVal('Programme', 'Program') || '').trim();
 
-    const completed = Math.max(0, parseInt(String(getVal('Completed', 'Completed Count', 'Uploaded'))) || 0);
-    const started = Math.max(0, parseInt(String(getVal('Started'))) || 0);
-    const notStarted = Math.max(0, parseInt(String(getVal('Not Started', 'NotStarted'))) || 0);
+    const completed = parseCleanCount(getVal('Completed', 'Completed Count', 'Uploaded'));
+    const started = parseCleanCount(getVal('Started'));
+    const notStarted = parseCleanCount(getVal('Not Started', 'NotStarted'));
 
     // Skip blank or invalid header echoes
     if (!name && !courseTitle && completed === 0) continue;
@@ -170,16 +181,22 @@ export function parseTeamGoogleSheet(data: ArrayBuffer): {
       const allRowValues = Object.values(row).map((v) => String(v ?? '').trim());
       const allRowText = allRowValues.join(' ').toLowerCase();
 
+      const isNegatedIgnore = /\b(do\s+not|don't|dont|not)\s+ignore\b/i.test(allRowText);
       const isExamNotThere =
-        /exam\s*(is)?\s*not\s*there/i.test(allRowText) ||
-        /ignore\s*(this)?/i.test(allRowText) ||
-        /no\s*exam/i.test(allRowText) ||
-        /exam\s*not\s*conducted/i.test(allRowText) ||
-        /exam\s*not\s*held/i.test(allRowText) ||
-        /not\s*conducted/i.test(allRowText);
+        !isNegatedIgnore &&
+        (/\bexam\s*(is)?\s*not\s*there\b/i.test(allRowText) ||
+          /\bignore\s*(this)?\b/i.test(allRowText) ||
+          /\bno\s*exam\b/i.test(allRowText) ||
+          /\bexam\s*not\s*conducted\b/i.test(allRowText) ||
+          /\bexam\s*not\s*held\b/i.test(allRowText) ||
+          /\bnot\s*conducted\b/i.test(allRowText));
 
-      const receivedCount = isExamNotThere ? 0 : Math.max(0, parseInt(String(rawReceived)) || 0);
-      const scannedCount = isExamNotThere ? 0 : (rawScanned ? Math.max(0, parseInt(String(rawScanned)) || 0) : receivedCount);
+      const receivedCount = isExamNotThere ? 0 : parseCleanCount(rawReceived);
+      const scannedCount = isExamNotThere
+        ? 0
+        : rawScanned !== '' && rawScanned !== null && rawScanned !== undefined
+        ? parseCleanCount(rawScanned)
+        : receivedCount;
 
       // If received count is 0 and no school, likely empty row (unless explicitly marked as no exam)
       if (!rawSchool && receivedCount === 0 && !isExamNotThere) continue;
@@ -280,8 +297,8 @@ export function reconcileIntakeVsPortal(
       isIgnored = true;
       ignoreReason = 'Ignored as it is not there in live sheet';
       discrepancy = 0;
-    } else if (hasIgnoredEntriesOnly && item.portalSlots.length === 0) {
-      // Google Sheet specified "Exam not there / ignore this"
+    } else if (hasIgnoredEntriesOnly && (item.portalSlots.length === 0 || portalCompleted === 0)) {
+      // Google Sheet specified "Exam not there / ignore this" (and no positive portal uploads contradict it)
       status = 'ignored_no_exam';
       isIgnored = true;
       ignoreReason = 'No exam on date (Ignored per Google Sheet)';
@@ -369,6 +386,11 @@ export function reconcileIntakeVsPortal(
     teammateMap.get(trimmed)!.push(e);
   }
 
+  const matrixByKey = new Map<string, ReconciledDateSchool>();
+  for (const m of matrix) {
+    matrixByKey.set(m.key, m);
+  }
+
   const teammates: TeammateSummary[] = [];
   for (const [name, entries] of teammateMap.entries()) {
     const activeEntries = entries.filter((e) => !e.isIgnored);
@@ -381,7 +403,7 @@ export function reconcileIntakeVsPortal(
     let totalPortalUploaded = 0;
     const handledKeys = new Set(activeEntries.map((e) => `${e.date}_${e.schoolCode}`));
     for (const key of handledKeys) {
-      const match = matrix.find((m) => m.key === key);
+      const match = matrixByKey.get(key);
       if (match) {
         totalPortalUploaded += match.portalCompleted;
       }
