@@ -92,12 +92,18 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
   const syncSheetRef = React.useRef<
     (overrideUrl?: string, targetSheetName?: string, isExplicitRefresh?: boolean, overrideSheetId?: string) => Promise<void>
   >(async () => {});
+  const parsedTargetScheduleIdsRef = React.useRef<string[]>([]);
+  const extractionSourceRef = React.useRef<'MANUAL' | 'EXCEL'>(extractionSource);
+  const hasExtractedRef = React.useRef<boolean>(hasExtracted);
+  const portalExcelEntriesRef = React.useRef<PortalCandidateExcelEntry[]>(portalExcelEntries);
+  portalExcelEntriesRef.current = portalExcelEntries;
 
   const handleBeforeSheetSwitch = React.useCallback(() => {
     setMasterRows([]);
     setAvailableSheets([]);
     setAllAvailableScheduleIds([]);
     setAvailableSchools([]);
+    hasExtractedRef.current = false;
     setHasExtracted(false);
     setSheetError(null);
   }, []);
@@ -118,6 +124,7 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
       .filter((t) => t.length > 0);
     return Array.from(new Set(tokens));
   }, [scheduleIdsInput]);
+  parsedTargetScheduleIdsRef.current = parsedTargetScheduleIds;
 
   // Connect & Fetch Master Sheet ("Total Data" subsheet priority)
   const handleFetchSheet = async (
@@ -176,7 +183,11 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
         availableIdsCount: (data.uniqueScheduleIds || []).length,
       });
 
-      if ((data.rows || []).length > 0 && portalExcelEntries.length > 0 && parsedTargetScheduleIds.length === 0) {
+      const hasManualIds = parsedTargetScheduleIdsRef.current.length > 0;
+      const userChoseManual = extractionSourceRef.current === 'MANUAL' && hasExtractedRef.current;
+      if ((data.rows || []).length > 0 && portalExcelEntriesRef.current.length > 0 && !hasManualIds && !userChoseManual) {
+        extractionSourceRef.current = 'EXCEL';
+        hasExtractedRef.current = true;
         setExtractionSource('EXCEL');
         setHasExtracted(true);
       }
@@ -205,6 +216,8 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
       return;
     }
     setSheetError(null);
+    extractionSourceRef.current = 'MANUAL';
+    hasExtractedRef.current = true;
     setExtractionSource('MANUAL');
     setHasExtracted(true);
   };
@@ -218,6 +231,7 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
       if (parsed.entries.length === 0) {
         setPortalExcelFile(file);
         setPortalExcelSheetName(parsed.sheetName);
+        portalExcelEntriesRef.current = [];
         setPortalExcelEntries([]);
         setPortalExcelUniqueSchedules([]);
         setPortalExcelError(
@@ -228,12 +242,15 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
 
       setPortalExcelFile(file);
       setPortalExcelSheetName(parsed.sheetName);
+      portalExcelEntriesRef.current = parsed.entries;
       setPortalExcelEntries(parsed.entries);
       setPortalExcelUniqueSchedules(parsed.uniqueScheduleIds);
       setShowExcelPreview(false);
 
       if (masterRows.length > 0) {
         setSheetError(null);
+        extractionSourceRef.current = 'EXCEL';
+        hasExtractedRef.current = true;
         setExtractionSource('EXCEL');
         setHasExtracted(true);
       }
@@ -245,11 +262,14 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
   const handleClearPortalExcel = () => {
     setPortalExcelFile(null);
     setPortalExcelSheetName('');
+    portalExcelEntriesRef.current = [];
     setPortalExcelEntries([]);
     setPortalExcelUniqueSchedules([]);
     setPortalExcelError(null);
     setShowExcelPreview(false);
-    if (extractionSource === 'EXCEL') {
+    if (extractionSourceRef.current === 'EXCEL') {
+      hasExtractedRef.current = false;
+      extractionSourceRef.current = 'MANUAL';
       setHasExtracted(false);
       setExtractionSource('MANUAL');
     }
@@ -266,6 +286,8 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
     }
     setSheetError(null);
     setPortalExcelError(null);
+    extractionSourceRef.current = 'EXCEL';
+    hasExtractedRef.current = true;
     setExtractionSource('EXCEL');
     setHasExtracted(true);
   };

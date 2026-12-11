@@ -1737,6 +1737,41 @@ export interface PortalCandidateExcelEntry {
   rowIndex: number;
 }
 
+const STANDALONE_EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+const SCHEDULE_COL_ALIASES = [
+  'scheduleid',
+  'examscheduleid',
+  'testid',
+  'slotid',
+  'externalid',
+  'schedule',
+];
+const CANDIDATE_EMAIL_COL_ALIASES = [
+  'studentemailid',
+  'studentemail',
+  'candidateemailid',
+  'candidateemail',
+  'studentdetails',
+  'emailid',
+  'email',
+  'mailid',
+  'rollno',
+  'studentid',
+];
+const CANDIDATE_EMAIL_EXCLUDE_TERMS = ['evaluator', 'chief', 'cheif', 'faculty'];
+const STATUS_COL_ALIASES = ['applicationstatus', 'status'];
+
+function extractCandidateEmail(val: any, allowNonEmailIdentifier: boolean): string {
+  const raw = String(val ?? '').trim();
+  if (!raw || isMissingOrPlaceholder(raw)) return '';
+  if (STANDALONE_EMAIL_RE.test(raw)) {
+    return raw.toLowerCase();
+  }
+  const facultyDecoded = extractFacultyEmail(raw);
+  if (facultyDecoded) return facultyDecoded;
+  return allowNonEmailIdentifier ? raw.toLowerCase() : '';
+}
+
 /**
  * Parses a portal Excel/CSV export (such as Applicationstatus) containing Schedule IDs
  * and Candidate Email IDs, handling blank spacer rows and unnamed evaluator columns.
@@ -1767,7 +1802,7 @@ export function parsePortalCandidateExcel(fileData: ArrayBuffer | Uint8Array): {
 
   const normHeader = (v: any) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
-  // Detect header row (handles row 0 or offset title rows)
+  // Detect header row (handles row 0 or offset title rows) using the same alias lists as findColIdx
   let headerRowIdx = 0;
   let bestScore = -1;
   const scanLimit = Math.min(matrix.length, 15);
@@ -1777,9 +1812,25 @@ export function parsePortalCandidateExcel(fileData: ArrayBuffer | Uint8Array): {
     for (const cell of row) {
       const h = normHeader(cell);
       if (!h) continue;
-      if (h === 'scheduleid' || h === 'testid' || h === 'externalid' || h === 'slotid') score += 3;
-      if (h === 'email' || h === 'studentemail' || h === 'candidateemail' || h === 'emailid' || h === 'studentdetails') score += 3;
-      if (h === 'sno' || h === 'applicationstatus') score += 1;
+
+      if (SCHEDULE_COL_ALIASES.includes(h)) {
+        score += 4;
+      } else if (h.length <= 28 && SCHEDULE_COL_ALIASES.some((a) => h.includes(a))) {
+        score += 1;
+      }
+
+      const isExcludedEmailHeader = CANDIDATE_EMAIL_EXCLUDE_TERMS.some((ex) => h.includes(ex));
+      if (!isExcludedEmailHeader) {
+        if (CANDIDATE_EMAIL_COL_ALIASES.includes(h)) {
+          score += 4;
+        } else if (h.length <= 28 && CANDIDATE_EMAIL_COL_ALIASES.some((a) => h.includes(a))) {
+          score += 1;
+        }
+      }
+
+      if (h === 'sno' || STATUS_COL_ALIASES.includes(h)) {
+        score += 1;
+      }
     }
     if (score > bestScore) {
       bestScore = score;
@@ -1809,30 +1860,9 @@ export function parsePortalCandidateExcel(fileData: ArrayBuffer | Uint8Array): {
     return -1;
   };
 
-  let colSchedule = findColIdx([
-    'scheduleid',
-    'examscheduleid',
-    'testid',
-    'slotid',
-    'externalid',
-    'schedule',
-  ]);
-  let colCandidateEmail = findColIdx(
-    [
-      'studentemailid',
-      'studentemail',
-      'candidateemailid',
-      'candidateemail',
-      'studentdetails',
-      'emailid',
-      'email',
-      'mailid',
-      'rollno',
-      'studentid',
-    ],
-    ['evaluator', 'chief', 'cheif', 'faculty']
-  );
-  const colStatus = findColIdx(['applicationstatus', 'status']);
+  const colSchedule = findColIdx(SCHEDULE_COL_ALIASES);
+  const colCandidateEmail = findColIdx(CANDIDATE_EMAIL_COL_ALIASES, CANDIDATE_EMAIL_EXCLUDE_TERMS);
+  const colStatus = findColIdx(STATUS_COL_ALIASES);
 
   const entries: PortalCandidateExcelEntry[] = [];
   const seenPairs = new Set<string>();
@@ -1848,7 +1878,7 @@ export function parsePortalCandidateExcel(fileData: ArrayBuffer | Uint8Array): {
     totalRawRows++;
 
     // Extract Schedule ID
-    let rawSched = colSchedule >= 0 ? row[colSchedule] : '';
+    const rawSched = colSchedule >= 0 ? row[colSchedule] : '';
     let scheduleId = extractScheduleId(rawSched);
     if (!scheduleId && colSchedule < 0) {
       for (const cell of row) {
@@ -1861,17 +1891,15 @@ export function parsePortalCandidateExcel(fileData: ArrayBuffer | Uint8Array): {
     }
     if (!scheduleId) continue;
 
-    // Extract Candidate Email
-    let rawEmail = colCandidateEmail >= 0 ? String(row[colCandidateEmail] ?? '').trim() : '';
-    let candidateEmail = extractFacultyEmail(rawEmail) || rawEmail.toLowerCase().trim();
+    // Extract Candidate Email (preserve standalone emails with underscores, e.g. jane_doe@example.com)
+    let candidateEmail = colCandidateEmail >= 0 ? extractCandidateEmail(row[colCandidateEmail], true) : '';
 
-    if (!candidateEmail || isMissingOrPlaceholder(candidateEmail)) {
-      candidateEmail = '';
+    if (!candidateEmail) {
       for (let c = 0; c < row.length; c++) {
         if (c === colSchedule || c === colStatus) continue;
         const h = headers[c] || '';
-        if (h.includes('evaluator') || h.includes('chief') || h.includes('cheif')) continue;
-        const extracted = extractFacultyEmail(row[c]);
+        if (CANDIDATE_EMAIL_EXCLUDE_TERMS.some((ex) => h.includes(ex))) continue;
+        const extracted = extractCandidateEmail(row[c], false);
         if (extracted) {
           candidateEmail = extracted;
           break;
