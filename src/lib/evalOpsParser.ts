@@ -1729,3 +1729,233 @@ export function generateEvalOpsExcel(
   // Write file directly to browser download
   XLSX.writeFile(wb, filename);
 }
+
+export interface PortalCandidateExcelEntry {
+  scheduleId: string;
+  candidateEmail: string;
+  applicationStatus?: string;
+  rowIndex: number;
+}
+
+/**
+ * Parses a portal Excel/CSV export (such as Applicationstatus) containing Schedule IDs
+ * and Candidate Email IDs, handling blank spacer rows and unnamed evaluator columns.
+ */
+export function parsePortalCandidateExcel(fileData: ArrayBuffer | Uint8Array): {
+  entries: PortalCandidateExcelEntry[];
+  sheetName: string;
+  uniqueScheduleIds: string[];
+  totalRawRows: number;
+} {
+  const workbook = XLSX.read(new Uint8Array(fileData), { type: 'array' });
+  const sheetNames = workbook.SheetNames || [];
+  if (sheetNames.length === 0) {
+    return { entries: [], sheetName: '', uniqueScheduleIds: [], totalRawRows: 0 };
+  }
+
+  const preferredSheet =
+    sheetNames.find((s) => /application|status|candidate|student|schedule/i.test(s)) || sheetNames[0];
+  const sheet = workbook.Sheets[preferredSheet];
+  if (!sheet) {
+    return { entries: [], sheetName: preferredSheet, uniqueScheduleIds: [], totalRawRows: 0 };
+  }
+
+  const matrix: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+  if (matrix.length === 0) {
+    return { entries: [], sheetName: preferredSheet, uniqueScheduleIds: [], totalRawRows: 0 };
+  }
+
+  const normHeader = (v: any) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  // Detect header row (handles row 0 or offset title rows)
+  let headerRowIdx = 0;
+  let bestScore = -1;
+  const scanLimit = Math.min(matrix.length, 15);
+  for (let r = 0; r < scanLimit; r++) {
+    const row = matrix[r] || [];
+    let score = 0;
+    for (const cell of row) {
+      const h = normHeader(cell);
+      if (!h) continue;
+      if (h === 'scheduleid' || h === 'testid' || h === 'externalid' || h === 'slotid') score += 3;
+      if (h === 'email' || h === 'studentemail' || h === 'candidateemail' || h === 'emailid' || h === 'studentdetails') score += 3;
+      if (h === 'sno' || h === 'applicationstatus') score += 1;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      headerRowIdx = r;
+    }
+  }
+
+  const headers = (matrix[headerRowIdx] || []).map((c) => normHeader(c));
+
+  const findColIdx = (candidates: string[], excludeSubstr?: string[]): number => {
+    for (const cand of candidates) {
+      const idx = headers.findIndex((h) => {
+        if (!h) return false;
+        if (excludeSubstr && excludeSubstr.some((ex) => h.includes(ex))) return false;
+        return h === cand;
+      });
+      if (idx >= 0) return idx;
+    }
+    for (const cand of candidates) {
+      const idx = headers.findIndex((h) => {
+        if (!h) return false;
+        if (excludeSubstr && excludeSubstr.some((ex) => h.includes(ex))) return false;
+        return h.includes(cand);
+      });
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  };
+
+  let colSchedule = findColIdx([
+    'scheduleid',
+    'examscheduleid',
+    'testid',
+    'slotid',
+    'externalid',
+    'schedule',
+  ]);
+  let colCandidateEmail = findColIdx(
+    [
+      'studentemailid',
+      'studentemail',
+      'candidateemailid',
+      'candidateemail',
+      'studentdetails',
+      'emailid',
+      'email',
+      'mailid',
+      'rollno',
+      'studentid',
+    ],
+    ['evaluator', 'chief', 'cheif', 'faculty']
+  );
+  const colStatus = findColIdx(['applicationstatus', 'status']);
+
+  const entries: PortalCandidateExcelEntry[] = [];
+  const seenPairs = new Set<string>();
+  const uniqueScheds = new Set<string>();
+  let totalRawRows = 0;
+
+  for (let r = headerRowIdx + 1; r < matrix.length; r++) {
+    const row = matrix[r];
+    if (!Array.isArray(row)) continue;
+
+    const nonEmptyCells = row.filter((c) => String(c ?? '').trim() !== '');
+    if (nonEmptyCells.length === 0) continue; // Skip blank spacer rows cleanly
+    totalRawRows++;
+
+    // Extract Schedule ID
+    let rawSched = colSchedule >= 0 ? row[colSchedule] : '';
+    let scheduleId = extractScheduleId(rawSched);
+    if (!scheduleId && colSchedule < 0) {
+      for (const cell of row) {
+        const s = extractScheduleId(cell);
+        if (s && /^\d{4,8}$/.test(s)) {
+          scheduleId = s;
+          break;
+        }
+      }
+    }
+    if (!scheduleId) continue;
+
+    // Extract Candidate Email
+    let rawEmail = colCandidateEmail >= 0 ? String(row[colCandidateEmail] ?? '').trim() : '';
+    let candidateEmail = extractFacultyEmail(rawEmail) || rawEmail.toLowerCase().trim();
+
+    if (!candidateEmail || isMissingOrPlaceholder(candidateEmail)) {
+      candidateEmail = '';
+      for (let c = 0; c < row.length; c++) {
+        if (c === colSchedule || c === colStatus) continue;
+        const h = headers[c] || '';
+        if (h.includes('evaluator') || h.includes('chief') || h.includes('cheif')) continue;
+        const extracted = extractFacultyEmail(row[c]);
+        if (extracted) {
+          candidateEmail = extracted;
+          break;
+        }
+      }
+    }
+
+    if (!candidateEmail || isMissingOrPlaceholder(candidateEmail)) continue;
+
+    const pairKey = `${scheduleId.toUpperCase()}::${candidateEmail.toLowerCase()}`;
+    if (seenPairs.has(pairKey)) continue;
+    seenPairs.add(pairKey);
+    uniqueScheds.add(scheduleId);
+
+    entries.push({
+      scheduleId,
+      candidateEmail,
+      applicationStatus: colStatus >= 0 ? String(row[colStatus] ?? '').trim() : '',
+      rowIndex: r + 1,
+    });
+  }
+
+  return {
+    entries,
+    sheetName: preferredSheet,
+    uniqueScheduleIds: Array.from(uniqueScheds).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
+    totalRawRows,
+  };
+}
+
+/**
+ * Matches uploaded portal candidate Excel entries against master "Total Data" rows
+ * by pairing Schedule ID with Candidate Email (or student local-part/roll number).
+ */
+export function matchPortalCandidatesWithMaster<
+  T extends { id: string; scheduleId: string; studentEmail: string; studentName: string }
+>(
+  excelEntries: PortalCandidateExcelEntry[],
+  masterRows: T[]
+): {
+  matchedRows: T[];
+  unmatchedEntries: PortalCandidateExcelEntry[];
+} {
+  const bySchedule = new Map<string, T[]>();
+  for (const row of masterRows) {
+    const sid = (extractScheduleId(row.scheduleId) || row.scheduleId || '').trim().toUpperCase();
+    if (!sid) continue;
+    const list = bySchedule.get(sid) || [];
+    list.push(row);
+    bySchedule.set(sid, list);
+  }
+
+  const matchedRows: T[] = [];
+  const unmatchedEntries: PortalCandidateExcelEntry[] = [];
+  const seenRowIds = new Set<string>();
+
+  for (const entry of excelEntries) {
+    const sidKey = (extractScheduleId(entry.scheduleId) || entry.scheduleId || '').trim().toUpperCase();
+    const candidates = bySchedule.get(sidKey) || [];
+    const targetEmail = entry.candidateEmail.trim().toLowerCase();
+    const targetLocal = targetEmail.includes('@') ? targetEmail.split('@')[0] : targetEmail;
+
+    const matches = candidates.filter((r) => {
+      const mEmail = (r.studentEmail || '').trim().toLowerCase();
+      const mName = (r.studentName || '').trim().toLowerCase();
+      if (mEmail === targetEmail || mName === targetEmail) return true;
+      if (targetLocal.length >= 4) {
+        const mLocal = mEmail.includes('@') ? mEmail.split('@')[0] : mEmail;
+        if (mLocal === targetLocal || mName === targetLocal) return true;
+      }
+      return false;
+    });
+
+    if (matches.length > 0) {
+      for (const m of matches) {
+        if (!seenRowIds.has(m.id)) {
+          seenRowIds.add(m.id);
+          matchedRows.push(m);
+        }
+      }
+    } else {
+      unmatchedEntries.push(entry);
+    }
+  }
+
+  return { matchedRows, unmatchedEntries };
+}

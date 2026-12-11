@@ -17,10 +17,18 @@ import {
   ShieldCheck,
   AlertOctagon,
   Building2,
+  Eye,
+  UploadCloud,
 } from 'lucide-react';
-import { isMissingOrPlaceholder } from '@/lib/evalOpsParser';
+import {
+  isMissingOrPlaceholder,
+  PortalCandidateExcelEntry,
+  parsePortalCandidateExcel,
+  matchPortalCandidatesWithMaster,
+} from '@/lib/evalOpsParser';
 import { CustomDropdown } from './CustomDropdown';
 import { SegmentedToggle } from './SegmentedToggle';
+import { FileDropzone } from './FileDropzone';
 import {
   useSavedEvalSheets,
   AddGoogleSheetHeaderButton,
@@ -64,6 +72,15 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
   // Schedule IDs Input
   const [scheduleIdsInput, setScheduleIdsInput] = useState<string>('');
   const [hasExtracted, setHasExtracted] = useState<boolean>(false);
+  const [extractionSource, setExtractionSource] = useState<'MANUAL' | 'EXCEL'>('MANUAL');
+
+  // Portal Candidate Excel Upload State (Card 03)
+  const [portalExcelFile, setPortalExcelFile] = useState<File | null>(null);
+  const [portalExcelSheetName, setPortalExcelSheetName] = useState<string>('');
+  const [portalExcelEntries, setPortalExcelEntries] = useState<PortalCandidateExcelEntry[]>([]);
+  const [portalExcelUniqueSchedules, setPortalExcelUniqueSchedules] = useState<string[]>([]);
+  const [portalExcelError, setPortalExcelError] = useState<string | null>(null);
+  const [showExcelPreview, setShowExcelPreview] = useState<boolean>(false);
 
   // Table Filters & Search
   const [tableSearch, setTableSearch] = useState<string>('');
@@ -158,6 +175,11 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
         totalRows: (data.rows || []).length,
         availableIdsCount: (data.uniqueScheduleIds || []).length,
       });
+
+      if ((data.rows || []).length > 0 && portalExcelEntries.length > 0 && parsedTargetScheduleIds.length === 0) {
+        setExtractionSource('EXCEL');
+        setHasExtracted(true);
+      }
     } catch (err: any) {
       clearTimeout(timeoutId);
       const isTimeout = err.name === 'AbortError';
@@ -172,7 +194,7 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
   };
   syncSheetRef.current = handleFetchSheet;
 
-  // Perform Extraction Filtering
+  // Perform Manual Extraction Filtering
   const handleExtractEntries = () => {
     if (masterRows.length === 0) {
       setSheetError('Please connect and fetch the master Google Sheet first.');
@@ -183,19 +205,92 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
       return;
     }
     setSheetError(null);
+    setExtractionSource('MANUAL');
     setHasExtracted(true);
   };
 
-  // Matched records: rows matching any target Schedule ID
+  // Upload & Parse Portal Candidate Status Excel (e.g. Applicationstatus)
+  const handlePortalExcelUpload = async (file: File) => {
+    setPortalExcelError(null);
+    try {
+      const buffer = await file.arrayBuffer();
+      const parsed = parsePortalCandidateExcel(buffer);
+      if (parsed.entries.length === 0) {
+        setPortalExcelFile(file);
+        setPortalExcelSheetName(parsed.sheetName);
+        setPortalExcelEntries([]);
+        setPortalExcelUniqueSchedules([]);
+        setPortalExcelError(
+          'No valid candidate rows with both Schedule ID and Email were found in this file. Please check the column headers.'
+        );
+        return;
+      }
+
+      setPortalExcelFile(file);
+      setPortalExcelSheetName(parsed.sheetName);
+      setPortalExcelEntries(parsed.entries);
+      setPortalExcelUniqueSchedules(parsed.uniqueScheduleIds);
+      setShowExcelPreview(false);
+
+      if (masterRows.length > 0) {
+        setSheetError(null);
+        setExtractionSource('EXCEL');
+        setHasExtracted(true);
+      }
+    } catch (err: any) {
+      setPortalExcelError(err?.message || 'Failed to read the uploaded Excel file.');
+    }
+  };
+
+  const handleClearPortalExcel = () => {
+    setPortalExcelFile(null);
+    setPortalExcelSheetName('');
+    setPortalExcelEntries([]);
+    setPortalExcelUniqueSchedules([]);
+    setPortalExcelError(null);
+    setShowExcelPreview(false);
+    if (extractionSource === 'EXCEL') {
+      setHasExtracted(false);
+      setExtractionSource('MANUAL');
+    }
+  };
+
+  const handleExtractFromExcel = () => {
+    if (masterRows.length === 0) {
+      setSheetError('Please connect and fetch the master Google Sheet first.');
+      return;
+    }
+    if (portalExcelEntries.length === 0) {
+      setPortalExcelError('Please upload a valid portal Excel file containing Schedule IDs and candidate emails.');
+      return;
+    }
+    setSheetError(null);
+    setPortalExcelError(null);
+    setExtractionSource('EXCEL');
+    setHasExtracted(true);
+  };
+
+  // Matched records: either Manual Schedule IDs OR Portal Excel (Schedule ID + Candidate Email)
   const targetIdsSet = useMemo(
     () => new Set(parsedTargetScheduleIds.map((id) => id.toUpperCase())),
     [parsedTargetScheduleIds]
   );
 
+  const excelMatchResult = useMemo(() => {
+    if (!hasExtracted || extractionSource !== 'EXCEL' || portalExcelEntries.length === 0) {
+      return { matchedRows: [] as ExtractedChiefRow[], unmatchedEntries: [] as PortalCandidateExcelEntry[] };
+    }
+    return matchPortalCandidatesWithMaster(portalExcelEntries, masterRows);
+  }, [hasExtracted, extractionSource, portalExcelEntries, masterRows]);
+
   const matchedEntries = useMemo(() => {
-    if (!hasExtracted || targetIdsSet.size === 0) return [];
+    if (!hasExtracted) return [];
+    if (extractionSource === 'EXCEL') {
+      return excelMatchResult.matchedRows;
+    }
+    if (targetIdsSet.size === 0) return [];
     return masterRows.filter((r) => r.scheduleId && targetIdsSet.has(r.scheduleId.toUpperCase()));
-  }, [hasExtracted, targetIdsSet, masterRows]);
+  }, [hasExtracted, extractionSource, excelMatchResult, targetIdsSet, masterRows]);
 
   // Which requested Schedule IDs were actually found in the master sheet
   const foundScheduleIds = useMemo(() => {
@@ -206,11 +301,12 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
     return Array.from(found);
   }, [matchedEntries]);
 
-  // Which requested Schedule IDs are MISSING from the master sheet
+  // Which requested Schedule IDs are MISSING from the master sheet (Manual mode)
   const missingScheduleIds = useMemo(() => {
+    if (extractionSource !== 'MANUAL') return [];
     const foundUpper = new Set(foundScheduleIds.map((id) => id.toUpperCase()));
     return parsedTargetScheduleIds.filter((id) => !foundUpper.has(id.toUpperCase()));
-  }, [parsedTargetScheduleIds, foundScheduleIds]);
+  }, [extractionSource, parsedTargetScheduleIds, foundScheduleIds]);
 
   // Set of all Schedule IDs flagged as Question-Wise Evaluation in master sheet
   const questionWiseScheduleIdsSet = useMemo(() => {
@@ -609,6 +705,154 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
         />
       </div>
 
+      {/* CARD 03: PORTAL EXCEL CANDIDATE MATCHER (Placed in available full-width space) */}
+      <div className="p-5 sm:p-6 rounded-2xl bg-[#09090b] border border-[#27272a] shadow-2xl space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-[#222222] gap-2">
+          <div className="flex items-center space-x-2.5">
+            <div className="w-7 h-7 rounded-lg bg-amber-400/15 border border-amber-400/35 text-amber-300 flex items-center justify-center text-xs font-mono font-bold">
+              03
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-bold text-white uppercase tracking-wider font-mono">
+                  Portal Excel Candidate Matcher
+                </h3>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-400/15 text-amber-300 font-semibold border border-amber-400/30">
+                  Match Excel Candidates in Total Data
+                </span>
+                {hasExtracted && extractionSource === 'EXCEL' && (
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                    Active Result Source
+                  </span>
+                )}
+              </div>
+              <span className="text-[10px] text-zinc-400 font-mono block mt-0.5">
+                Upload portal Excel (e.g. Applicationstatus) containing Schedule Id &amp; candidate Email IDs to extract Chief Evaluator details only for those candidates.
+              </span>
+            </div>
+          </div>
+
+          {portalExcelEntries.length > 0 && (
+            <div className="flex items-center space-x-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowExcelPreview((p) => !p)}
+                className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg border border-[#27272a] hover:bg-[#121214] text-zinc-300 hover:text-white text-[11px] font-mono transition-colors"
+              >
+                <Eye className="w-3 h-3" />
+                <span>{showExcelPreview ? 'Hide Excel Preview' : 'Preview Uploaded'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleClearPortalExcel}
+                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg border border-[#27272a] hover:bg-rose-500/10 hover:border-rose-500/30 text-zinc-400 hover:text-rose-300 text-[11px] font-mono transition-colors"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Clear</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+          <div className="lg:col-span-7">
+            <FileDropzone
+              title="Drop portal candidate Excel here (Applicationstatus)"
+              subtitle="Reads Schedule Id & candidate Email IDs • Supports .xlsx, .xls, .csv"
+              selectedFile={portalExcelFile}
+              onFileSelect={handlePortalExcelUpload}
+              onClearFile={handleClearPortalExcel}
+              icon={<UploadCloud className="w-5 h-5 text-amber-300" />}
+              statusBadge={
+                portalExcelEntries.length > 0 ? (
+                  <span className="text-[10px] font-mono px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                    Sheet: {portalExcelSheetName} • {portalExcelEntries.length} Candidates across {portalExcelUniqueSchedules.length} Schedule IDs
+                  </span>
+                ) : null
+              }
+            />
+          </div>
+
+          <div className="lg:col-span-5 flex flex-col justify-between space-y-3 p-4 rounded-xl bg-[#050505] border border-[#222222] h-full">
+            <div className="space-y-2 text-xs">
+              <div className="flex items-center justify-between font-mono text-[11px]">
+                <span className="text-zinc-400">Parsed Candidates:</span>
+                <strong className="text-white">{portalExcelEntries.length}</strong>
+              </div>
+              <div className="flex items-center justify-between font-mono text-[11px]">
+                <span className="text-zinc-400">Unique Schedule IDs:</span>
+                <strong className="text-amber-300">{portalExcelUniqueSchedules.length}</strong>
+              </div>
+              <div className="flex items-center justify-between font-mono text-[11px]">
+                <span className="text-zinc-400">Google Sheet Total Data:</span>
+                <strong className={masterRows.length > 0 ? 'text-emerald-400' : 'text-zinc-500'}>
+                  {masterRows.length > 0 ? `${masterRows.length.toLocaleString()} rows ready` : 'Not Connected'}
+                </strong>
+              </div>
+              {portalExcelUniqueSchedules.length > 0 && (
+                <div className="pt-1 border-t border-[#1a1a1a] flex flex-wrap gap-1">
+                  {portalExcelUniqueSchedules.slice(0, 8).map((sid) => (
+                    <span
+                      key={sid}
+                      className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 border border-zinc-700"
+                    >
+                      {sid}
+                    </span>
+                  ))}
+                  {portalExcelUniqueSchedules.length > 8 && (
+                    <span className="text-[10px] font-mono text-zinc-500 px-1 py-0.5">
+                      +{portalExcelUniqueSchedules.length - 8} more
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleExtractFromExcel}
+              disabled={portalExcelEntries.length === 0 || masterRows.length === 0}
+              className="w-full inline-flex items-center justify-center space-x-2 px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-black font-bold text-xs transition-colors shadow-lg disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-black" />
+              <span>Match Excel Candidates in Total Data</span>
+            </button>
+          </div>
+        </div>
+
+        {portalExcelError && (
+          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center space-x-2">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{portalExcelError}</span>
+          </div>
+        )}
+
+        {showExcelPreview && portalExcelEntries.length > 0 && (
+          <div className="overflow-x-auto rounded-xl border border-[#27272a] bg-[#050505] max-h-56">
+            <table className="w-full text-left text-[11px] font-mono">
+              <thead className="bg-[#121214] text-zinc-400 border-b border-[#27272a] sticky top-0">
+                <tr>
+                  <th className="py-2 px-3">Row</th>
+                  <th className="py-2 px-3">Schedule ID</th>
+                  <th className="py-2 px-3">Candidate Email</th>
+                  <th className="py-2 px-3">Application Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#222222] text-zinc-300">
+                {portalExcelEntries.slice(0, 15).map((e, idx) => (
+                  <tr key={`${e.scheduleId}_${e.candidateEmail}_${idx}`}>
+                    <td className="py-1.5 px-3 text-zinc-500">{e.rowIndex}</td>
+                    <td className="py-1.5 px-3 text-white font-bold">{e.scheduleId}</td>
+                    <td className="py-1.5 px-3 text-zinc-200">{e.candidateEmail}</td>
+                    <td className="py-1.5 px-3 text-zinc-400">{e.applicationStatus || '–'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       {/* CHIEF EVALUATOR EXTRACTION RESULTS */}
       {hasExtracted && (
         <div className="space-y-4 animate-in fade-in duration-200">
@@ -616,12 +860,23 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
           <div className={`grid grid-cols-2 ${questionWiseMatchedScheduleIds.length > 0 ? 'md:grid-cols-5' : 'md:grid-cols-4'} gap-3.5`}>
             <div className="p-4 rounded-2xl bg-[#09090b] border border-[#27272a]">
               <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 block">
-                Target IDs Requested
+                {extractionSource === 'EXCEL' ? 'Excel Candidates' : 'Target IDs Requested'}
               </span>
               <span className="text-xl font-bold font-mono text-white block mt-1">
-                {parsedTargetScheduleIds.length}
+                {extractionSource === 'EXCEL' ? (
+                  <>
+                    {matchedEntries.length}{' '}
+                    <span className="text-xs text-zinc-500 font-normal">/ {portalExcelEntries.length}</span>
+                  </>
+                ) : (
+                  parsedTargetScheduleIds.length
+                )}
               </span>
-              <span className="text-[10px] text-zinc-500 font-mono block mt-0.5">Unique schedule IDs</span>
+              <span className="text-[10px] text-zinc-500 font-mono block mt-0.5">
+                {extractionSource === 'EXCEL'
+                  ? `Matched across ${foundScheduleIds.length} schedule(s)`
+                  : 'Unique schedule IDs'}
+              </span>
             </div>
 
             <div className="p-4 rounded-2xl bg-[#09090b] border border-emerald-500/20 bg-emerald-500/5">
@@ -680,7 +935,29 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
             </div>
           </div>
 
-          {/* Missing IDs Warning Box */}
+          {/* Unmatched Excel Candidates Warning Box (Excel Mode) */}
+          {extractionSource === 'EXCEL' && excelMatchResult.unmatchedEntries.length > 0 && (
+            <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs space-y-1.5">
+              <div className="flex items-center space-x-2 text-amber-300 font-semibold">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>
+                  {excelMatchResult.unmatchedEntries.length} Excel Candidate(s) Not Found in Connected &quot;Total Data&quot;:
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5 pt-1 max-h-28 overflow-y-auto">
+                {excelMatchResult.unmatchedEntries.map((u, i) => (
+                  <span
+                    key={`${u.scheduleId}_${u.candidateEmail}_${i}`}
+                    className="font-mono text-[11px] px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/30 text-amber-200"
+                  >
+                    {u.scheduleId} • {u.candidateEmail}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Missing IDs Warning Box (Manual Mode) */}
           {missingScheduleIds.length > 0 && (
             <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs space-y-1.5">
               <div className="flex items-center space-x-2 text-amber-300 font-semibold">
@@ -767,13 +1044,24 @@ export const ChiefEvalScheduleExtractor: React.FC = () => {
           {/* Table Card (Strictly 3 Columns: Schedule ID, Chief Evaluator Email ID, Student Details) */}
           <div className="bg-[#09090b] rounded-2xl border border-[#27272a] overflow-hidden shadow-2xl space-y-3">
             <div className="p-4 border-b border-[#27272a] flex flex-col md:flex-row md:items-center justify-between gap-3">
-              <div className="flex items-center space-x-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono flex items-center space-x-2">
                   <span>Extracted Chief Evaluator Records</span>
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 font-normal">
                     ({displayedEntries.length.toLocaleString()})
                   </span>
                 </h4>
+                <span
+                  className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                    extractionSource === 'EXCEL'
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                      : 'bg-zinc-800 text-zinc-300 border-zinc-700'
+                  }`}
+                >
+                  {extractionSource === 'EXCEL'
+                    ? `Portal Excel: ${portalExcelFile?.name || 'Uploaded'}`
+                    : 'Manual Schedule IDs'}
+                </span>
               </div>
 
               {/* Filters & Actions */}
