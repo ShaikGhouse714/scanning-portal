@@ -579,6 +579,15 @@ export async function POST(request: Request) {
 
     const colSchedule = findCol('schedule id', 'schedule_id', 'scheduleid', 'schedule', 'slot id', 'test id');
     const colCycle = findCol('evaluation cycle', 'eval cycle', 'cycle', 'round');
+    const colOpenedTo = findCol(
+      'opened to',
+      'openedto',
+      'opened_to',
+      'result opened to',
+      'opened for',
+      'cycle opened to',
+      'open to'
+    );
     const colOpenDate = findCol('result open date', 'open date', 'result open', 'opendate');
     const colCloseDate = findCol('result close date', 'close date', 'result close', 'closedate');
     const colCloseTime = findCol('result close time', 'close time', 'closetime', 'time');
@@ -600,6 +609,7 @@ export async function POST(request: Request) {
     );
 
     const schoolsSet = new Set<string>();
+    const openedToSet = new Set<string>();
 
     let actionRequiredCount = 0;
     let expiredCount = 0;
@@ -615,6 +625,11 @@ export async function POST(request: Request) {
 
       // 2. Evaluation Cycle (Col B)
       const evaluationCycle = (colCycle ? String(row[colCycle] ?? '').trim() : '') || 'primary';
+
+      // 2b. Opened To (Col C - preserves exact casing/hyphenation so "reevaluation" and "Re-evaluation" remain distinct)
+      const rawOpenedTo = colOpenedTo ? String(row[colOpenedTo] ?? '').trim() : '';
+      const openedTo = isBlankValue(rawOpenedTo) ? '' : rawOpenedTo;
+      if (openedTo) openedToSet.add(openedTo);
 
       // 3. Result Open Date (Col C)
       const rawOpenDate = colOpenDate ? row[colOpenDate] : '';
@@ -678,6 +693,7 @@ export async function POST(request: Request) {
         id: `res_${idx + 1}_${scheduleId || idx}`,
         scheduleId: scheduleId || `SCH-${idx + 1}`,
         evaluationCycle,
+        openedTo,
         resultOpenDate,
         resultCloseDate,
         resultCloseTime,
@@ -703,6 +719,7 @@ export async function POST(request: Request) {
       notAssignedCount,
       notRequiredCount,
       schools: Array.from(schoolsSet).sort(),
+      openedToValues: Array.from(openedToSet),
       rows,
     });
   } catch (error: any) {

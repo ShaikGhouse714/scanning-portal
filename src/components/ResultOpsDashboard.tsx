@@ -50,6 +50,7 @@ export interface ResultRow {
   id: string;
   scheduleId: string;
   evaluationCycle: string;
+  openedTo?: string;
   resultOpenDate: string;
   resultCloseDate: string;
   resultCloseTime: string;
@@ -60,6 +61,69 @@ export interface ResultRow {
   isExpired: boolean;
   status: 'EXPIRED_ACTION_REQUIRED' | 'ACTIVE' | 'ASSIGNED' | 'NOT_REQUIRED';
   raw: Record<string, any>;
+}
+
+/**
+ * Classifies "Opened To" entries cleanly while keeping "reevaluation" (unhyphenated)
+ * and "Re-evaluation" (hyphenated) visually and textually distinct.
+ */
+function getOpenedToBadgeMeta(val?: string): {
+  kind: 'reevaluation_unhyphenated' | 're_evaluation_hyphenated' | 'chief' | 'other' | 'empty';
+  label: string;
+  tag?: string;
+  badgeClass: string;
+  dotClass: string;
+} {
+  const raw = (val || '').trim();
+  if (!raw) {
+    return {
+      kind: 'empty',
+      label: '–',
+      badgeClass: '',
+      dotClass: '',
+    };
+  }
+
+  const lower = raw.toLowerCase();
+
+  // Hyphenated "Re-evaluation" (distinct from unhyphenated "reevaluation")
+  if (lower.includes('re-eval') || lower.includes('re eval')) {
+    return {
+      kind: 're_evaluation_hyphenated',
+      label: raw,
+      tag: 'Hyphenated',
+      badgeClass: 'bg-indigo-500/15 border-indigo-500/35 text-indigo-400',
+      dotClass: 'bg-indigo-400 rotate-45 rounded-[1px]',
+    };
+  }
+
+  // Unhyphenated "reevaluation"
+  if (lower.includes('reeval')) {
+    return {
+      kind: 'reevaluation_unhyphenated',
+      label: raw,
+      tag: 'No hyphen',
+      badgeClass: 'bg-amber-500/20 border-amber-500/30 text-amber-300',
+      dotClass: 'bg-amber-400 rounded-full',
+    };
+  }
+
+  // Chief / Evaluator entries (including common sheet spelling "Cheif")
+  if (lower.includes('chief') || lower.includes('cheif')) {
+    return {
+      kind: 'chief',
+      label: raw,
+      badgeClass: 'bg-sky-500/15 border-sky-500/30 text-sky-400',
+      dotClass: 'bg-sky-400 rounded-full',
+    };
+  }
+
+  return {
+    kind: 'other',
+    label: raw,
+    badgeClass: 'bg-zinc-800 border-zinc-700 text-zinc-300',
+    dotClass: 'bg-zinc-400 rounded-full',
+  };
 }
 
 const DEFAULT_SHEETS: SavedResultSheet[] = [
@@ -148,6 +212,7 @@ export const ResultOpsDashboard: React.FC = () => {
   const [activeTabFilter, setActiveTabFilter] = useState<'ACTION_REQUIRED' | 'ALL' | 'ACTIVE' | 'ASSIGNED' | 'NOT_REQUIRED'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedSchool, setSelectedSchool] = useState<string>('ALL');
+  const [selectedOpenedTo, setSelectedOpenedTo] = useState<string>('ALL');
   const [copiedSuccess, setCopiedSuccess] = useState<boolean>(false);
 
   // CSV Export & Actions State (Action Required Tab Only)
@@ -229,6 +294,8 @@ export const ResultOpsDashboard: React.FC = () => {
       setSheetUrl(found.url);
       setTargetSubsheet(found.subsheetName || 'Result view');
       setRows([]);
+      setSelectedOpenedTo('ALL');
+      setSelectedSchool('ALL');
       setSyncError(null);
       if (found.url) {
         handleSyncSheet(found.url, found.subsheetName, found.id);
@@ -394,6 +461,8 @@ export const ResultOpsDashboard: React.FC = () => {
       setSheetUrl(filtered[0].url);
       setTargetSubsheet(filtered[0].subsheetName);
       setRows([]);
+      setSelectedOpenedTo('ALL');
+      setSelectedSchool('ALL');
     }
   };
 
@@ -423,6 +492,22 @@ export const ResultOpsDashboard: React.FC = () => {
     return rows.filter((r) => getRowStatus(r) === 'NOT_REQUIRED');
   }, [rows, getRowStatus]);
 
+  // Distinct "Opened To" options (strict exact match keeps "reevaluation" separate from "Re-evaluation")
+  const openedToOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    rows.forEach((r) => {
+      const val = (r.openedTo || '').trim();
+      if (!val) return;
+      counts.set(val, (counts.get(val) || 0) + 1);
+    });
+    return Array.from(counts.entries()).map(([val, count]) => ({
+      value: val,
+      label: val,
+      count,
+      meta: getOpenedToBadgeMeta(val),
+    }));
+  }, [rows]);
+
   // Filtered rows for data table
   const displayedRows = useMemo(() => {
     let list = rows;
@@ -441,6 +526,10 @@ export const ResultOpsDashboard: React.FC = () => {
       list = list.filter((r) => r.schoolName === selectedSchool);
     }
 
+    if (selectedOpenedTo !== 'ALL') {
+      list = list.filter((r) => (r.openedTo || '').trim() === selectedOpenedTo);
+    }
+
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
       list = list.filter(
@@ -448,12 +537,13 @@ export const ResultOpsDashboard: React.FC = () => {
           r.scheduleId.toLowerCase().includes(q) ||
           r.schoolName.toLowerCase().includes(q) ||
           r.evaluationCycle.toLowerCase().includes(q) ||
+          (r.openedTo || '').toLowerCase().includes(q) ||
           r.resultCloseDate.toLowerCase().includes(q)
       );
     }
 
     return list;
-  }, [rows, activeTabFilter, actionRequiredRows, activeRows, assignedRows, notRequiredRows, selectedSchool, searchQuery]);
+  }, [rows, activeTabFilter, actionRequiredRows, activeRows, assignedRows, notRequiredRows, selectedSchool, selectedOpenedTo, searchQuery]);
 
   // Copy Action Required Schedule IDs to Clipboard
   const handleCopyActionRequiredIds = () => {
@@ -491,6 +581,7 @@ export const ResultOpsDashboard: React.FC = () => {
     const excelData = displayedRows.map((r) => ({
       'Schedule id': r.scheduleId,
       'Evaluation Cycle': r.evaluationCycle,
+      'Opened To': r.openedTo || '–',
       'Result Open Date': r.resultOpenDate,
       'Result Close Date': r.resultCloseDate,
       'Result Close Time': formatDisplayTime(r.resultCloseTime),
@@ -512,6 +603,7 @@ export const ResultOpsDashboard: React.FC = () => {
     ws['!cols'] = [
       { wch: 16 },
       { wch: 18 },
+      { wch: 20 },
       { wch: 18 },
       { wch: 18 },
       { wch: 18 },
@@ -940,6 +1032,29 @@ export const ResultOpsDashboard: React.FC = () => {
               )}
             </div>
 
+            {/* Exact Opened-To Filter Dropdown (separates "reevaluation" vs "Re-evaluation") */}
+            {openedToOptions.length > 0 && (
+              <CustomDropdown
+                size="sm"
+                menuAlign="right"
+                value={selectedOpenedTo}
+                onChange={setSelectedOpenedTo}
+                icon={Eye}
+                placeholder="All Opened To"
+                className="max-w-[190px]"
+                minMenuWidth="min-w-[240px]"
+                options={[
+                  { value: 'ALL', label: `All Opened To (${rows.length})` },
+                  ...openedToOptions.map((opt) => ({
+                    value: opt.value,
+                    label: opt.label,
+                    sublabel: opt.meta.tag,
+                    badge: String(opt.count),
+                  })),
+                ]}
+              />
+            )}
+
             {/* Searchable School Filter Dropdown */}
             {schoolsList.length > 1 && (
               <CustomDropdown
@@ -1073,6 +1188,7 @@ export const ResultOpsDashboard: React.FC = () => {
               <tr>
                 <th className="py-3 px-3.5">Schedule ID</th>
                 <th className="py-3 px-3">Evaluation Cycle</th>
+                <th className="py-3 px-3">Opened To</th>
                 <th className="py-3 px-3">Result Open Date</th>
                 <th className="py-3 px-3">Result Close Date</th>
                 <th className="py-3 px-3">Result Close Time</th>
@@ -1085,7 +1201,7 @@ export const ResultOpsDashboard: React.FC = () => {
             <tbody className="divide-y divide-[#27272a] font-mono text-zinc-300">
               {displayedRows.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-zinc-500 text-xs">
+                  <td colSpan={10} className="py-12 text-center text-zinc-500 text-xs">
                     {rows.length === 0
                       ? 'No data synchronized yet. Click "Sync Live Sheet" above to fetch Result view rows.'
                       : 'No records match your selected filter or search.'}
@@ -1095,6 +1211,7 @@ export const ResultOpsDashboard: React.FC = () => {
                 displayedRows.map((r) => {
                   const currentStatus = getRowStatus(r);
                   const isAction = currentStatus === 'EXPIRED_ACTION_REQUIRED';
+                  const openedMeta = getOpenedToBadgeMeta(r.openedTo);
                   return (
                     <tr
                       key={r.id}
@@ -1120,6 +1237,30 @@ export const ResultOpsDashboard: React.FC = () => {
                         <span className="px-2 py-0.5 rounded bg-purple-500/10 border border-purple-500/20 text-[11px]">
                           {r.evaluationCycle}
                         </span>
+                      </td>
+
+                      {/* Opened To (Distinguishes "reevaluation" vs "Re-evaluation" vs "Cheif") */}
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        {openedMeta.kind === 'empty' ? (
+                          <span className="text-zinc-500">–</span>
+                        ) : (
+                          <span
+                            className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${openedMeta.badgeClass}`}
+                            title={
+                              openedMeta.tag
+                                ? `${openedMeta.label} (${openedMeta.tag})`
+                                : openedMeta.label
+                            }
+                          >
+                            <span className={`w-1.5 h-1.5 shrink-0 ${openedMeta.dotClass}`} />
+                            <span>{openedMeta.label}</span>
+                            {openedMeta.tag && (
+                              <span className="text-[9px] font-mono opacity-80 border-l border-current/30 pl-1.5">
+                                {openedMeta.tag}
+                              </span>
+                            )}
+                          </span>
+                        )}
                       </td>
 
                       {/* Result Open Date */}
